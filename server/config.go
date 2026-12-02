@@ -48,6 +48,16 @@ var (
 const (
 	DefaultWebPushExpiryWarningDuration = 55 * 24 * time.Hour
 	DefaultWebPushExpiryDuration        = 60 * 24 * time.Hour
+
+	// DefaultWebPushFanoutConcurrency is the default upper bound on simultaneously in-flight
+	// Web Push delivery requests across all messages being fanned out at the same time
+	DefaultWebPushFanoutConcurrency = 16
+
+	// MinWebPushFanoutConcurrency and MaxWebPushFanoutConcurrency bound the configurable value:
+	// 1 preserves the old serial behavior, while the hard maximum keeps a misconfiguration from
+	// overwhelming the push services and the host's connection/goroutine budget
+	MinWebPushFanoutConcurrency = 1
+	MaxWebPushFanoutConcurrency = 64
 )
 
 // Defines default abuse ban-feed settings (see BanFile, BanWindow, BanThreshold, BanWeights)
@@ -240,6 +250,7 @@ type Config struct {
 	WebPushStartupQueries                string
 	WebPushExpiryDuration                time.Duration
 	WebPushExpiryWarningDuration         time.Duration
+	WebPushFanoutConcurrency             int           // Max number of in-flight Web Push delivery requests across all concurrent fan-outs
 	BanFile                              string        // Abuse ban-feed: file that fail2ban tails; empty string disables the feature
 	BanWindow                            time.Duration // Abuse ban-feed: rolling window over which weighted strikes are counted
 	BanThreshold                         int           // Abuse ban-feed: weighted strikes per window before a prefix is banned
@@ -372,6 +383,7 @@ func NewConfig() *Config {
 		WebPushEmailAddress:                  "",
 		WebPushExpiryDuration:                DefaultWebPushExpiryDuration,
 		WebPushExpiryWarningDuration:         DefaultWebPushExpiryWarningDuration,
+		WebPushFanoutConcurrency:             DefaultWebPushFanoutConcurrency,
 		BanFile:                              "",
 		BanWindow:                            DefaultBanWindow,
 		BanThreshold:                         DefaultBanThreshold,
@@ -380,6 +392,20 @@ func NewConfig() *Config {
 		BuildDate:                            "",
 		BuildCommit:                          "",
 	}
+}
+
+// NormalizeWebPushFanoutConcurrency clamps the configured Web Push fan-out concurrency into the
+// safe [MinWebPushFanoutConcurrency, MaxWebPushFanoutConcurrency] range. A zero value (unset) is
+// replaced by the default, so a missing or explicitly-zero config still fans out concurrently.
+func NormalizeWebPushFanoutConcurrency(n int) int {
+	if n <= 0 {
+		return DefaultWebPushFanoutConcurrency
+	} else if n < MinWebPushFanoutConcurrency {
+		return MinWebPushFanoutConcurrency
+	} else if n > MaxWebPushFanoutConcurrency {
+		return MaxWebPushFanoutConcurrency
+	}
+	return n
 }
 
 // Hash computes an SHA-256 hash of the build and the configuration visible to the web app. This is used

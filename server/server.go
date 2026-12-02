@@ -78,6 +78,7 @@ type Server struct {
 	userManager       *user.Manager                       // Might be nil!
 	messageCache      *message.Cache                      // Database that stores the messages
 	webPush           *webpush.Store                      // Database that stores web push subscriptions
+	webPushFanoutSem  chan struct{}                       // Bounds in-flight Web Push delivery requests across all concurrent fan-outs; nil if Web Push is disabled
 	attachment        *attachment.Store                   // Attachment store (file system or S3)
 	stripe            stripeAPI                           // Stripe API, can be replaced with a mock
 	priceCache        *util.LookupCache[map[string]int64] // Stripe price ID -> price as cents (USD implied!)
@@ -252,6 +253,14 @@ func New(conf *Config) (*Server, error) {
 			return nil, err
 		}
 	}
+	// A shared semaphore (not one per fan-out) is what makes the bound hold when several messages
+	// are published at once: the total number of in-flight delivery requests never exceeds the
+	// configured concurrency, so requests cannot pile up without limit.
+	var webPushFanoutSem chan struct{}
+	if wp != nil {
+		webPushFanoutSem = make(chan struct{}, NormalizeWebPushFanoutConcurrency(conf.WebPushFanoutConcurrency))
+		conf.WebPushFanoutConcurrency = cap(webPushFanoutSem)
+	}
 	topicIDs, err := messageCache.Topics()
 	if err != nil {
 		return nil, err
@@ -295,20 +304,21 @@ func New(conf *Config) (*Server, error) {
 		advertiseURL = "http://" + conf.ClusterListen
 	}
 	s := &Server{
-		config:          conf,
-		db:              pool,
-		messageCache:    messageCache,
-		webPush:         wp,
-		attachment:      attachmentStore,
-		twilio:          twilioClient,
-		mailer:          sender,
-		ban:             banner,
-		topics:          topics,
-		messages:        messages,
-		messagesHistory: []int64{messages},
-		messagesFlushed: messages, // The loaded total is already persisted; only new publishes are deltas
-		stripe:          stripe,
-		streams:         newStreamRegistry(),
+		config:           conf,
+		db:               pool,
+		messageCache:     messageCache,
+		webPush:          wp,
+		webPushFanoutSem: webPushFanoutSem,
+		attachment:       attachmentStore,
+		twilio:           twilioClient,
+		mailer:           sender,
+		ban:              banner,
+		topics:           topics,
+		messages:         messages,
+		messagesHistory:  []int64{messages},
+		messagesFlushed:  messages, // The loaded total is already persisted; only new publishes are deltas
+		stripe:           stripe,
+		streams:          newStreamRegistry(),
 	}
 	s.priceCache = util.NewLookupCache(s.fetchStripePrices, conf.StripePriceCacheDuration)
 	var userManager *user.Manager

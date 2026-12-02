@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/SherClockHolmes/webpush-go"
@@ -119,11 +120,28 @@ func (s *Server) publishToWebPushEndpoints(v *visitor, m *model.Message) {
 		log.Tag(tagWebPush).Err(err).With(v, m).Warn("Unable to marshal expiring payload")
 		return
 	}
+	// Fan out with bounded concurrency. The semaphore is shared across all fan-outs, so the
+	// combined number of in-flight delivery requests (and goroutines actually doing HTTP work)
+	// is capped even when many messages are published at once; waiting publishers queue on the
+	// semaphore instead of launching unbounded requests. Each subscription is still handled
+	// independently: a slow, failing or rate-limiting endpoint only blocks its own slot, and
+	// every subscription is attempted exactly once with the original success/cleanup semantics.
+	var wg sync.WaitGroup
 	for _, subscription := range subscriptions {
-		if err := s.sendWebPushNotification(subscription, payload, v, m); err != nil {
-			log.Tag(tagWebPush).Err(err).With(v, m, subscription).Warn("Unable to publish web push message")
-		}
+		s.webPushFanoutSem <- struct{}{} // Acquire before launching the goroutine, so waiters cannot pile up
+		wg.Add(1)
+		go func(subscription *wpush.Subscription) {
+			defer wg.Done()
+			defer func() { <-s.webPushFanoutSem }()
+			// webpush-go encrypts into and mutates the passed message buffer, so each concurrent
+			// delivery needs its own copy; sharing the slice would be a data race
+			payloadCopy := append([]byte(nil), payload...)
+			if err := s.sendWebPushNotification(subscription, payloadCopy, v, m); err != nil {
+				log.Tag(tagWebPush).Err(err).With(v, m, subscription).Warn("Unable to publish web push message")
+			}
+		}(subscription)
 	}
+	wg.Wait()
 }
 
 func (s *Server) pruneAndNotifyWebPushSubscriptions() {
