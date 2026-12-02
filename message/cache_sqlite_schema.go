@@ -39,6 +39,13 @@ const (
 		);
 		CREATE INDEX IF NOT EXISTS idx_mid ON messages (mid);
 		CREATE INDEX IF NOT EXISTS idx_sequence_id ON messages (sequence_id);
+		-- At most one pending (unpublished) plan per topic + Sequence-ID: scheduled replacements
+		-- are atomic delete+insert transactions, and this partial unique index is the cross-connection
+		-- guarantee that concurrent replacements cannot leave two plans behind. Empty sequence IDs
+		-- (direct cache writes; the HTTP layer always assigns one) are excluded, and published messages
+		-- (immediate updates/action events) are excluded too, so repeated immediate messages with the
+		-- same Sequence-ID keep their existing history.
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_sequence_pending ON messages (topic, sequence_id) WHERE published = 0 AND sequence_id <> '';
 		CREATE INDEX IF NOT EXISTS idx_time ON messages (time);
 		CREATE INDEX IF NOT EXISTS idx_topic ON messages (topic);
 		CREATE INDEX IF NOT EXISTS idx_topic_published_time ON messages (topic, published, time);
@@ -174,6 +181,21 @@ const (
 	sqliteMigrate16To17CreateIndexQuery = `
 		CREATE INDEX IF NOT EXISTS idx_topic_published_time ON messages (topic, published, time);
 	`
+
+	// 17 -> 18: one pending scheduled plan per topic + sequence ID (see ReplaceScheduledBySequenceID).
+	// The old delete-then-insert flow could leave duplicate unpublished rows under concurrent
+	// replacements, so collapse those first, keeping the newest row (highest row id) per key. The
+	// deleted rows' attachment files become orphans and are reclaimed by the attachment sync loop.
+	sqliteMigrate17To18DedupePendingQuery = `
+		DELETE FROM messages
+		WHERE published = 0 AND sequence_id <> ''
+		  AND id NOT IN (
+			SELECT MAX(id) FROM messages WHERE published = 0 AND sequence_id <> '' GROUP BY topic, sequence_id
+		  );
+	`
+	sqliteMigrate17To18CreateUniquePendingIndexQuery = `
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_sequence_pending ON messages (topic, sequence_id) WHERE published = 0 AND sequence_id <> '';
+	`
 )
 
 var (
@@ -207,6 +229,13 @@ func sqliteMigrations(cacheDuration time.Duration) schema.Migrations {
 		{From: 14, To: 15}: schema.Nop, // Corresponds to Postgres migration
 		{From: 15, To: 16}: schema.Nop, // 15 -> 16 adds the Postgres claim column; SQLite is single-node
 		{From: 16, To: 17}: schema.Query(sqliteMigrate16To17CreateIndexQuery),
+		{From: 17, To: 18}: schema.Func(func(tx *sql.Tx) error {
+			if _, err := tx.Exec(sqliteMigrate17To18DedupePendingQuery); err != nil {
+				return err
+			}
+			_, err := tx.Exec(sqliteMigrate17To18CreateUniquePendingIndexQuery)
+			return err
+		}),
 	}
 }
 

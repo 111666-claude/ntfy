@@ -55,11 +55,12 @@ func TestPostgresStore_Migration_From14(t *testing.T) {
 	require.Nil(t, err)
 	store, err := message.NewPostgresStore(testDB, 0, 0)
 	require.Nil(t, err)
-	// The 14 -> 15, 15 -> 16 and 16 -> 17 steps ran: version bumped, partial index created, claim column
-	// added, (topic, published, id) index created
+	// The 14 -> 15, 15 -> 16, 16 -> 17 and 17 -> 18 steps ran: version bumped, partial index
+	// created, claim column added, (topic, published, id) index created, and the one-pending-plan
+	// unique partial index created
 	var version int
 	require.Nil(t, testDB.QueryRow(`SELECT version FROM schema_version WHERE store = 'message'`).Scan(&version))
-	require.Equal(t, 17, version)
+	require.Equal(t, 18, version)
 	var claimedAtCount int
 	require.Nil(t, testDB.QueryRow(`SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'message' AND column_name = 'claimed_at' AND table_schema = current_schema()`).Scan(&claimedAtCount))
 	require.Equal(t, 1, claimedAtCount)

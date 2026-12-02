@@ -2712,6 +2712,10 @@ You can update or replace a scheduled message before it is delivered by publishi
 from the server and replaced with the new one. This is different from [updating notifications](#updating-notifications) 
 after delivery, where both messages are kept in the cache.
 
+The replacement is atomic: the old schedule and the new one are committed together, so a failure while writing the
+new schedule leaves the previous scheduled message (and its attachments) intact and due for delivery. Concurrent
+updates with the same topic and sequence ID converge on a single pending schedule.
+
 This is particularly useful for implementing a **watchdog that triggers when your script stops sending heartbeat messages**.
 This mechanism is also called a [dead man's switch](https://en.wikipedia.org/wiki/Dead_man%27s_switch).
 

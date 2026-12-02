@@ -1207,23 +1207,29 @@ func (s *Server) handlePublishInternal(w http.ResponseWriter, r *http.Request, v
 		logvrm(v, r, m).Tag(tagPublish).Debug("Message delayed, will process later")
 	}
 	if cache {
-		// Delete any existing scheduled message with the same sequence ID. Without a client-provided
-		// sequence ID, it is the message's own fresh ID and nothing can match, so skip the round trip.
 		if m.SequenceID != m.ID {
-			deletedIDs, err := s.messageCache.DeleteScheduledBySequenceID(t.ID, m.SequenceID)
+			// Atomic scheduled replacement for the same topic + Sequence-ID: the previous pending
+			// plan is deleted and the new plan written in one cache transaction, so a write failure
+			// rolls the old plan back. Attachment files of replaced plans are removed only after
+			// the transaction committed; on failure the old plan and its attachments stay
+			// deliverable. Without a client-provided sequence ID, it is the message's own fresh ID
+			// and nothing can match, so skip the replacement round trip and queue/write normally.
+			replacedIDs, err := s.messageCache.ReplaceScheduledBySequenceID(m)
 			if err != nil {
 				return nil, err
 			}
-			// Delete attachment files for deleted scheduled messages
-			if s.attachment != nil && len(deletedIDs) > 0 {
-				if err := s.attachment.Remove(deletedIDs...); err != nil {
-					logvrm(v, r, m).Tag(tagPublish).Err(err).Warn("Error removing attachments for deleted scheduled messages")
+			// Delete attachment files for the replaced scheduled messages, now that the new plan is
+			// durably committed. A removal failure only leaves an orphan reclaimed by the sync loop.
+			if s.attachment != nil && len(replacedIDs) > 0 {
+				if err := s.attachment.Remove(replacedIDs...); err != nil {
+					logvrm(v, r, m).Tag(tagPublish).Err(err).Warn("Error removing attachments for replaced scheduled messages")
 				}
 			}
-		}
-		logvrm(v, r, m).Tag(tagPublish).Debug("Adding message to cache")
-		if err := s.messageCache.AddMessage(m); err != nil {
-			return nil, err
+		} else {
+			logvrm(v, r, m).Tag(tagPublish).Debug("Adding message to cache")
+			if err := s.messageCache.AddMessage(m); err != nil {
+				return nil, err
+			}
 		}
 	}
 	s.mu.Lock()

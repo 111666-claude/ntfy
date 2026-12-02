@@ -87,10 +87,21 @@ type Cache struct {
 	written chan struct{} // Closed once the batch writer has drained the queue (after queue.Close)
 	nop     bool
 	mu      *sync.Mutex // nil for PostgreSQL (concurrent writes supported), set for SQLite (single writer)
-	queries queries
+	// replaceMu serializes scheduled replacements for one cache process. The replacement is a
+	// single transaction per call (delete the old pending plan, insert the new one), and the
+	// database enforces the one-pending-plan invariant across processes (see the partial unique
+	// index), but serializing in-process callers makes concurrent heartbeats all succeed with a
+	// single survivor instead of racing on the index.
+	replaceMu sync.Mutex
+	queries   queries
 	// claimTimeout is how long this node's claim on a due message holds off the others; it is a
 	// field only so tests can shorten it
 	claimTimeout time.Duration
+	// replaceHookForTest, when non-nil, runs inside ReplaceScheduledBySequenceID's transaction
+	// after the old rows are deleted and the replacement inserted but before commit. Returning an
+	// error rolls the transaction back; a blocking hook holds the transaction open as a barrier.
+	// Always nil in production; installed via SetReplaceHookForTest.
+	replaceHookForTest func() error
 }
 
 // Marker is a resolved since=<mid> marker (see ResolveMarker): its row id and publish time, and
@@ -506,6 +517,53 @@ func (c *Cache) DeleteScheduledBySequenceID(topic, sequenceID string) ([]string,
 		}
 		return ids, nil
 	})
+}
+
+// ReplaceScheduledBySequenceID atomically replaces every unpublished (scheduled) message with
+// m.Topic and m.SequenceID by m: the old pending plans are deleted and m is inserted in one
+// transaction. It returns the IDs of the replaced rows; the caller may remove their attachment
+// files only after this method returns nil (the transaction committed). If any step fails, the
+// transaction rolls back, so the old plans (and the attachment files the caller has not touched)
+// remain and are still due for delivery.
+//
+// The partial unique index idx_..._topic_sequence_pending backs the one-pending-plan invariant
+// across processes; replaceMu serializes concurrent replacements within this cache.
+func (c *Cache) ReplaceScheduledBySequenceID(m *model.Message) (replacedIDs []string, err error) {
+	c.replaceMu.Lock()
+	defer c.replaceMu.Unlock()
+	c.maybeLock()
+	defer c.maybeUnlock()
+	if c.nop {
+		return nil, nil
+	}
+	return db.QueryTx(c.db, func(tx *sql.Tx) ([]string, error) {
+		rows, err := tx.Query(c.queries.selectScheduledMessageIDsBySeqID, m.Topic, m.SequenceID)
+		if err != nil {
+			return nil, err
+		}
+		ids, err := readStrings(rows)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(c.queries.deleteScheduledBySequenceID, m.Topic, m.SequenceID); err != nil {
+			return nil, err
+		}
+		if err := c.queries.insertMessages(tx, []*model.Message{m}); err != nil {
+			return nil, err
+		}
+		if c.replaceHookForTest != nil {
+			if err := c.replaceHookForTest(); err != nil {
+				return nil, err
+			}
+		}
+		return ids, nil
+	})
+}
+
+// SetReplaceHookForTest installs or clears the hook run inside ReplaceScheduledBySequenceID's
+// transaction before commit (see Cache.replaceHookForTest). Test-only.
+func (c *Cache) SetReplaceHookForTest(hook func() error) {
+	c.replaceHookForTest = hook
 }
 
 // ExpireMessages marks messages in the given topics as expired
