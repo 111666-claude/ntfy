@@ -1066,14 +1066,22 @@ func (s *Server) handleMatrixDiscovery(w http.ResponseWriter) error {
 // dispatch delivers m to local subscribers and fires the requested side-effect targets. It is
 // the single choke point through which every published message must pass; t may be nil when
 // the topic has no local subscribers (delayed sender).
+//
+// A message with the explicit silent priority (model.Message.Silent) is history-only: the
+// caller persists it and poll/history replays still return it, but it must not reach the
+// live subscription stream or any push target (Firebase, Web Push, upstream wake-up, e-mail
+// phone call). The cluster relay still carries the message so peers apply the same rule and
+// shared-cache tails stay consistent; the receive-side and tail paths guard themselves too.
 func (s *Server) dispatch(v *visitor, t *topic, m *model.Message, opts dispatchOpts) error {
+	silent := m.Silent()
 	// Hand the message to the other cluster nodes: fire-and-forget, so a slow or dead peer never
 	// delays the publisher. Nop single-node.
 	if err := s.cluster.ForwardMessage(m); err != nil {
 		logvm(v, m).Err(err).Warn("Unable to forward message to cluster peers")
 	}
-	// Deliver to local subscribers
-	if t != nil {
+	// Deliver to local subscribers. Silent messages skip the live fan-out entirely; they remain
+	// readable from the cache via polling and history replay (see sendOldMessages).
+	if t != nil && !silent {
 		if opts.async {
 			go func() {
 				if err := t.Publish(v, m); err != nil {
@@ -1084,21 +1092,25 @@ func (s *Server) dispatch(v *visitor, t *topic, m *model.Message, opts dispatchO
 			return err
 		}
 	}
-	// Fire the requested side-effect targets
-	if s.firebaseClient != nil && opts.firebase {
-		go s.sendToFirebase(v, m)
-	}
-	if s.mailer != nil && opts.email != "" {
-		go s.sendEmail(v, m, opts.email)
-	}
-	if s.config.TwilioAccount != "" && opts.call != "" {
-		go s.callPhone(v, m, opts.call)
-	}
-	if s.config.UpstreamBaseURL != "" && opts.upstream {
-		go s.forwardPollRequest(v, m)
-	}
-	if s.config.WebPushPublicKey != "" && opts.webPush {
-		go s.publishToWebPushEndpoints(v, m)
+	// Fire the requested side-effect targets. For silent messages every push/notification
+	// channel is suppressed regardless of the per-request opts (which may explicitly name an
+	// e-mail or call target).
+	if !silent {
+		if s.firebaseClient != nil && opts.firebase {
+			go s.sendToFirebase(v, m)
+		}
+		if s.mailer != nil && opts.email != "" {
+			go s.sendEmail(v, m, opts.email)
+		}
+		if s.config.TwilioAccount != "" && opts.call != "" {
+			go s.callPhone(v, m, opts.call)
+		}
+		if s.config.UpstreamBaseURL != "" && opts.upstream {
+			go s.forwardPollRequest(v, m)
+		}
+		if s.config.WebPushPublicKey != "" && opts.webPush {
+			go s.publishToWebPushEndpoints(v, m)
+		}
 	}
 	return nil
 }
@@ -1467,6 +1479,13 @@ func (s *Server) parsePublishParams(r *http.Request, m *model.Message) (cache bo
 	}
 	var e error
 	priorityStr = readParam(r, "x-priority", "priority", "prio", "p")
+	// Explicit boolean alias (X-Silent: yes / ?silent=1) for the silent lowest priority.
+	// The priority parameter/token remains the canonical mechanism; an explicit priority
+	// always takes precedence. This never touches the internal zero value: an omitted
+	// priority still parses to PriorityUnset and keeps the default behavior.
+	if priorityStr == "" && readBoolParam(r, false, "x-silent", "silent") {
+		priorityStr = util.PrioritySilentToken
+	}
 	if !template.Enabled() {
 		m.Priority, e = util.ParsePriority(priorityStr)
 		if e != nil {
@@ -2364,8 +2383,15 @@ func (s *Server) transformBodyJSON(next handleFunc) handleFunc {
 		if m.Title != "" {
 			r.Header.Set("X-Title", m.Title)
 		}
-		if m.Priority != 0 {
-			r.Header.Set("X-Priority", fmt.Sprintf("%d", m.Priority))
+		if m.Priority != publishPriority(util.PriorityUnset) {
+			if int(m.Priority) == util.PrioritySilent {
+				r.Header.Set("X-Priority", util.PrioritySilentToken)
+			} else {
+				r.Header.Set("X-Priority", fmt.Sprintf("%d", m.Priority))
+			}
+		} else if m.Silent {
+			// JSON boolean alias: {"silent": true} selects the history-only silent level.
+			r.Header.Set("X-Priority", util.PrioritySilentToken)
 		}
 		if len(m.Tags) > 0 {
 			r.Header.Set("X-Tags", strings.Join(m.Tags, ","))

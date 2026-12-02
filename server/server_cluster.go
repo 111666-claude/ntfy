@@ -18,6 +18,12 @@ import (
 // nodes keep publishing to. A subscriber that comes along later gets it from its since= read of
 // the cache, or from the tail (which sends what never went out here).
 func (s *Server) deliverFromBus(m *model.Message) {
+	// Silent messages are history-only on every node: the origin suppressed live delivery
+	// and all push side effects, so a relayed silent message must not fan out to this node's
+	// subscribers either. Later reads get it from the cache/history.
+	if m.Silent() {
+		return
+	}
 	s.mu.RLock()
 	t, ok := s.topics[m.Topic]
 	s.mu.RUnlock()

@@ -101,6 +101,18 @@ func (m *Message) ForJSON() *Message {
 	return m
 }
 
+// Silent reports whether the message carries the explicit silent priority
+// (util.PrioritySilent). Such a message is a history-only note: it passes the
+// normal authentication, persistence and history/poll read paths, but every
+// live-delivery and push side effect must be suppressed.
+//
+// This is an exact comparison against the explicit sentinel. The zero value
+// Priority == util.PriorityUnset means "priority not specified" and keeps the
+// historical default behavior, so it must never be treated as silent.
+func (m *Message) Silent() bool {
+	return m.Priority == util.PrioritySilent
+}
+
 // Size returns an approximate byte size of the variable-length, publisher-controlled parts of a
 // message. It is used to budget cache replays, so it deliberately counts every field a publisher
 // can grow rather than trying to match the exact wire size.

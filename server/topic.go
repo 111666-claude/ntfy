@@ -155,6 +155,12 @@ func (t *topic) deliver(v *visitor, messages []*model.Message) int {
 	pending := make(map[*topicSubscriber][]*model.Message)
 	// Pick the subscribers that have not had each message, and record it as gone out to all of them now
 	for _, m := range messages {
+		if m.Silent() {
+			// Explicit silent priority is history-only: never fan it out to live subscribers,
+			// regardless of the caller (publish, cache tail replay or cluster relay). It is
+			// still served from the cache by polling/history reads.
+			continue
+		}
 		at, ok := t.delivered[m.ID]
 		for _, s := range t.subscribers {
 			if !ok || !s.subscribedAt.Before(at) {

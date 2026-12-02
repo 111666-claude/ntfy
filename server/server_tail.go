@@ -43,6 +43,13 @@ func (s *Server) runTail() {
 func (s *Server) publishMissed(messages []*model.Message) {
 	byTopic := make(map[string][]*model.Message)
 	for _, m := range messages {
+		// Silent (history-only) messages must never reach live subscribers through the
+		// cache tail: the publish path deliberately skipped the live fan-out, and the tail
+		// would otherwise replay the committed row to every attached subscriber (including
+		// shortly after a silent publish). They remain served by poll/history reads.
+		if m.Silent() {
+			continue
+		}
 		byTopic[m.Topic] = append(byTopic[m.Topic], m)
 	}
 	for topicID, topicMessages := range byTopic {

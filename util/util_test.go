@@ -101,8 +101,8 @@ func TestSplitNoEmpty(t *testing.T) {
 }
 
 func TestParsePriority(t *testing.T) {
-	priorities := []string{"", "1", "2", "3", "4", "5", "min", "LOW", "   default ", "HIgh", "max", "urgent"}
-	expected := []int{0, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 5}
+	priorities := []string{"", "silent", "SILENT", " -1 ", "1", "2", "3", "4", "5", "min", "LOW", "   default ", "HIgh", "max", "urgent"}
+	expected := []int{PriorityUnset, PrioritySilent, PrioritySilent, PrioritySilent, PriorityMin, PriorityLow, PriorityDefault, PriorityHigh, PriorityMax, PriorityMin, PriorityLow, PriorityDefault, PriorityHigh, PriorityMax, PriorityMax}
 	for i, priority := range priorities {
 		actual, err := ParsePriority(priority)
 		require.Nil(t, err)
@@ -111,7 +111,7 @@ func TestParsePriority(t *testing.T) {
 }
 
 func TestParsePriority_Invalid(t *testing.T) {
-	priorities := []string{"-1", "6", "aa", "-", "o=1"}
+	priorities := []string{"-2", "0", "6", "aa", "-", "o=1", "silently", "mute"}
 	for _, priority := range priorities {
 		_, err := ParsePriority(priority)
 		require.Equal(t, errInvalidPriority, err)
@@ -119,8 +119,8 @@ func TestParsePriority_Invalid(t *testing.T) {
 }
 
 func TestPriorityString(t *testing.T) {
-	priorities := []int{0, 1, 2, 3, 4, 5}
-	expected := []string{"default", "min", "low", "default", "high", "max"}
+	priorities := []int{PriorityUnset, PrioritySilent, PriorityMin, PriorityLow, PriorityDefault, PriorityHigh, PriorityMax}
+	expected := []string{"default", "silent", "min", "low", "default", "high", "max"}
 	for i, priority := range priorities {
 		actual, err := PriorityString(priority)
 		require.Nil(t, err)

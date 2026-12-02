@@ -450,6 +450,7 @@ The following priorities exist:
 | **Default priority** | *(none)*                                   | `3` | `default`      | Short default vibration and sound. Default notification behavior.                                      |
 | Low priority         | ![min priority](static/img/priority-2.svg) | `2` | `low`          | No vibration or sound. Notification will not visibly show up until notification drawer is pulled down. |
 | Min priority         | ![min priority](static/img/priority-1.svg) | `1` | `min`          | No vibration or sound. The notification will be under the fold in "Other notifications".               |
+| **Silent priority**  | *(none)*                                   | `-1` | `silent`      | History-only note: authenticated, persisted and readable via polling/history, but delivered to **no** live subscription stream and **no** push channel (Firebase, Web Push, e-mail, phone call, upstream wake-up). |
 
 You can set the priority with the header `X-Priority` (or any of its aliases: `Priority`, `prio`, or `p`).
 
@@ -529,6 +530,45 @@ You can set the priority with the header `X-Priority` (or any of its aliases: `P
   ![priority notification](static/img/priority-detail-overview.png){ width=500 }
   <figcaption>Detail view of priority notifications</figcaption>
 </figure>
+
+### Silent (history-only) messages
+
+Use the explicit **silent** priority when an event only needs to remain in the topic history for
+later inspection — e.g. a runtime log line or a state transition that operators query afterwards —
+and must not interrupt anyone connected to the topic. Select it with `X-Priority: silent`
+(or the numeric ID `-1`); the same token works in the `priority` query parameter (including the
+`priority=silent` history filter), in [message templating](#message-templating), and in
+[JSON publishing](#publish-as-json) as `"priority": -1` or `"priority": "silent"` (a `"silent": true`
+boolean alias is accepted as well). The `X-Silent: yes` / `?silent=1` parameters are aliases too.
+Delayed messages keep the same semantics when they become due.
+
+A silent message is processed exactly like any other publish: it passes authentication and
+authorization, is persisted, counts towards the topic history and stats, and is returned by active
+polling and history replays (including `?priority=silent`). It is however **not** sent to the
+live subscription stream (SSE/JSON/raw/WebSocket — neither the direct fan-out nor the cache-tail
+replay), and it does not trigger Firebase, Web Push, [e-mail](#e-mail-publishing), [phone calls](#phone-calls),
+or the upstream poll-request wake-up — even if the publish request also carries `email` or `call`
+targets.
+
+Omitting the priority keeps the historical default: the internal zero value means "priority not
+set" and behaves as the default priority (`3`); it is never interpreted as silent. Explicit
+`priority=0` is not a valid priority token.
+
+``` bash
+# Publish a history-only event
+curl -H "X-Priority: silent" -d "cron job completed" ntfy.sh/ops-events
+
+# Read silent events back from history
+curl "ntfy.sh/ops-events/json?poll=1&priority=silent"
+```
+
+``` json
+// JSON publish to the root URL: the numeric silent sentinel (-1) or the token
+POST / HTTP/1.1
+Content-Type: application/json
+
+{ "topic": "ops-events", "message": "cron job completed", "priority": -1 }
+```
 
 ## Tags & emojis 🥳 🎉
 _Supported on:_ :material-android: :material-apple: :material-firefox:
@@ -3727,7 +3767,8 @@ all the supported fields:
 | `message`     | -        | *string*                         | `Some message`                            | Message body; set to `triggered` if empty or not passed                                   |
 | `title`       | -        | *string*                         | `Some title`                              | Message [title](#message-title)                                                           |
 | `tags`        | -        | *string array*                   | `["tag1","tag2"]`                         | List of [tags](#tags-emojis) that may or not map to emojis                                |
-| `priority`    | -        | *int (one of: 1, 2, 3, 4, or 5)* | `4`                                       | Message [priority](#message-priority) with 1=min, 3=default and 5=max                     |
+| `priority`    | -        | *int or token (`-1`/`silent`, `1`..`5`, or names like `high`)* | `4`                                       | Message [priority](#message-priority); `-1`/`silent` is history-only (no live stream or push), 1=min, 3=default and 5=max |
+| `silent`      | -        | *bool*                           | `true`                                    | Alias for `"priority": "silent"`; ignored when `priority` is set to a non-zero value      |
 | `actions`     | -        | *JSON array*                     | *(see [action buttons](#action-buttons))* | Custom [user action buttons](#action-buttons) for notifications                           |
 | `click`       | -        | *URL*                            | `https://example.com`                     | Website opened when notification is [clicked](#click-action)                              |
 | `attach`      | -        | *URL*                            | `https://example.com/file.jpg`            | URL of an attachment, see [attach via URL](#attach-file-from-a-url)                       |

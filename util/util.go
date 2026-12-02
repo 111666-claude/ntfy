@@ -196,41 +196,73 @@ func ValidRandomString(s string, length int) bool {
 	return true
 }
 
+// Priority levels used by the publish API and stored on messages.
+//
+// The user-facing scale is 1..5 (1 = min/quietest, 5 = max/urgent), with 3 the
+// default. PriorityUnset (0) is the Go zero value for an omitted priority and
+// keeps the historical default behavior (it is treated as the default level for
+// display and query filtering); it is never an explicit publisher choice.
+//
+// PrioritySilent (-1) is the explicit "silent" lowest level, below PriorityMin.
+// A message carrying it is authenticated, persisted and kept in topic history
+// (and therefore readable via polling/history replay), but it is not delivered
+// to the live subscription stream and does not trigger Firebase, Web Push,
+// upstream wake-up, e-mail or phone calls. Because it is a distinct stored value,
+// it can never be confused with PriorityUnset (0): omitting the priority still
+// yields the original default behavior.
+const (
+	PriorityUnset   = 0
+	PriorityMin     = 1
+	PriorityLow     = 2
+	PriorityDefault = 3
+	PriorityHigh    = 4
+	PriorityMax     = 5
+	PrioritySilent  = -1
+)
+
+// PrioritySilentToken is the canonical textual name for PrioritySilent in
+// headers, query parameters, JSON and templates.
+const PrioritySilentToken = "silent"
+
 // ParsePriority parses a priority string into its equivalent integer value
 func ParsePriority(priority string) (int, error) {
 	p := strings.TrimSpace(strings.ToLower(priority))
 	switch p {
 	case "":
-		return 0, nil
+		return PriorityUnset, nil
+	case PrioritySilentToken, "-1":
+		return PrioritySilent, nil
 	case "1", "min":
-		return 1, nil
+		return PriorityMin, nil
 	case "2", "low":
-		return 2, nil
+		return PriorityLow, nil
 	case "3", "default":
-		return 3, nil
+		return PriorityDefault, nil
 	case "4", "high":
-		return 4, nil
+		return PriorityHigh, nil
 	case "5", "max", "urgent":
-		return 5, nil
+		return PriorityMax, nil
 	default:
-		return 0, errInvalidPriority
+		return PriorityUnset, errInvalidPriority
 	}
 }
 
 // PriorityString converts a priority number to a string
 func PriorityString(priority int) (string, error) {
 	switch priority {
-	case 0:
+	case PriorityUnset:
 		return "default", nil
-	case 1:
+	case PrioritySilent:
+		return PrioritySilentToken, nil
+	case PriorityMin:
 		return "min", nil
-	case 2:
+	case PriorityLow:
 		return "low", nil
-	case 3:
+	case PriorityDefault:
 		return "default", nil
-	case 4:
+	case PriorityHigh:
 		return "high", nil
-	case 5:
+	case PriorityMax:
 		return "max", nil
 	default:
 		return "", errInvalidPriority

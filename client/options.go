@@ -28,8 +28,9 @@ func WithTitle(title string) PublishOption {
 	return WithHeader("X-Title", title)
 }
 
-// WithPriority adds a priority to a message. The priority can be either a number (1=min, 5=max),
-// or the corresponding names (see util.ParsePriority).
+// WithPriority adds a priority to a message. The priority can be either a number (-1=silent/
+// history-only, 1=min, 5=max), or the corresponding names (see util.ParsePriority; "silent"
+// selects the history-only level that is persisted and poll-readable but never streamed or pushed).
 func WithPriority(priority string) PublishOption {
 	return WithHeader("X-Priority", priority)
 }

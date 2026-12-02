@@ -1,7 +1,9 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
+	"strings"
 
 	"heckel.io/ntfy/v2/cluster"
 	"heckel.io/ntfy/v2/model"
@@ -9,26 +11,64 @@ import (
 	"heckel.io/ntfy/v2/util"
 )
 
+// publishPriority is the priority field of a JSON publish body. The JSON API historically
+// accepts the numeric priority scale (1..5); it additionally accepts the same token
+// vocabulary as the X-Priority header, including the explicit silent level
+// ("silent" or the numeric sentinel -1), so header, JSON and template publishing share
+// one semantics. The zero value means "priority not specified" and keeps the default.
+type publishPriority int
+
+// UnmarshalJSON accepts a JSON number (e.g. 4 or the silent sentinel -1) or a JSON
+// string holding a priority token (e.g. "high", "silent").
+func (p *publishPriority) UnmarshalJSON(b []byte) error {
+	trimmed := strings.TrimSpace(string(b))
+	if trimmed == "" || trimmed == "null" {
+		*p = publishPriority(util.PriorityUnset)
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var token string
+		if err := json.Unmarshal(b, &token); err != nil {
+			return err
+		}
+		priority, err := util.ParsePriority(token)
+		if err != nil {
+			return err
+		}
+		*p = publishPriority(priority)
+		return nil
+	}
+	var priority int
+	if err := json.Unmarshal(b, &priority); err != nil {
+		return err
+	}
+	*p = publishPriority(priority)
+	return nil
+}
+
 // publishMessage is used as input when publishing as JSON
 type publishMessage struct {
-	Topic      string         `json:"topic"`
-	SequenceID string         `json:"sequence_id"`
-	Title      string         `json:"title"`
-	Message    string         `json:"message"`
-	Priority   int            `json:"priority"`
-	Tags       []string       `json:"tags"`
-	Click      string         `json:"click"`
-	Icon       string         `json:"icon"`
-	Actions    []model.Action `json:"actions"`
-	Attach     string         `json:"attach"`
-	Markdown   bool           `json:"markdown"`
-	Filename   string         `json:"filename"`
-	Email      string         `json:"email"`
-	Call       string         `json:"call"`
-	Cache      string         `json:"cache"`    // use string as it defaults to true (or use &bool instead)
-	Firebase   string         `json:"firebase"` // use string as it defaults to true (or use &bool instead)
-	Delay      string         `json:"delay"`
-	Timezone   string         `json:"timezone"`
+	Topic      string          `json:"topic"`
+	SequenceID string          `json:"sequence_id"`
+	Title      string          `json:"title"`
+	Message    string          `json:"message"`
+	Priority   publishPriority `json:"priority"`
+	// Silent is an explicit boolean alias for the silent priority. It is only honored
+	// when Priority was not set to a non-zero value, so an explicit priority always wins.
+	Silent   bool           `json:"silent"`
+	Tags     []string       `json:"tags"`
+	Click    string         `json:"click"`
+	Icon     string         `json:"icon"`
+	Actions  []model.Action `json:"actions"`
+	Attach   string         `json:"attach"`
+	Markdown bool           `json:"markdown"`
+	Filename string         `json:"filename"`
+	Email    string         `json:"email"`
+	Call     string         `json:"call"`
+	Cache    string         `json:"cache"`    // use string as it defaults to true (or use &bool instead)
+	Firebase string         `json:"firebase"` // use string as it defaults to true (or use &bool instead)
+	Delay    string         `json:"delay"`
+	Timezone string         `json:"timezone"`
 }
 
 // dispatchOpts selects which delivery targets fire for a published message, beyond delivery
@@ -86,8 +126,8 @@ func (q *queryFilter) Pass(msg *model.Message) bool {
 		return false
 	}
 	messagePriority := msg.Priority
-	if messagePriority == 0 {
-		messagePriority = 3 // For query filters, default priority (3) is the same as "not set" (0)
+	if messagePriority == util.PriorityUnset {
+		messagePriority = util.PriorityDefault // For query filters, default priority (3) is the same as "not set" (0)
 	}
 	if len(q.Priority) > 0 && !util.Contains(q.Priority, messagePriority) {
 		return false
