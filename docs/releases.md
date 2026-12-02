@@ -2422,6 +2422,7 @@ and the [ntfy Android app](https://github.com/binwiederhier/ntfy-android/release
 * Reservations: wildcard access entries with an underscore (e.g. `mytopic_*`) now block reservations of topics they cover, so users can no longer reserve a topic inside such a namespace and become its owner (thanks to [@DogukanK](https://github.com/DogukanK) for reporting)
 * Reservations: users on a tier with a reservation limit of 0 can no longer reserve topics (the limit was treated as unlimited) (thanks to [@DogukanK](https://github.com/DogukanK) for reporting)
 * Rate limiting: read all `X-Forwarded-For` (or configured proxy header) lines, not just the first, so clients behind proxies like HAProxy can no longer spoof their IP address to bypass the per-IP rate and login limits (thanks to [@immanuel-lam](https://github.com/immanuel-lam) for reporting)
+* Scheduled (delayed) messages: the due sender now re-checks the original publisher's current write access to the topic before delivery. A message scheduled while the publisher had write access is no longer delivered after the access was revoked, the topic was transferred to another account, or the publisher's account was deleted; the scheduled message is cancelled and an auditable log event and `ntfy_delayed_messages_cancelled_total` metric record the reason. A temporary failure of the permission store retries the message instead of denying or delivering it
 
 **Bug fixes + maintenance:**
 

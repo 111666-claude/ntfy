@@ -2298,6 +2298,13 @@ func (s *Server) runDelayedSender() {
 	}
 }
 
+// Auditable terminal reasons for stopping a due scheduled message (see cancelDelayedMessage).
+// They are stable strings used in log fields and the ntfy_delayed_messages_cancelled_total metric.
+const (
+	delayedCancelReasonUserDeleted = "user_deleted"            // Original publisher's account was removed (hard or soft delete)
+	delayedCancelReasonWriteDenied = "write_permission_denied" // Current topic permissions no longer grant the publisher write
+)
+
 func (s *Server) sendDelayedMessages() error {
 	if s.cluster.Draining() {
 		return nil // On its way out: claiming now could leave a claimed message unsent; the next leader sends it
@@ -2307,13 +2314,17 @@ func (s *Server) sendDelayedMessages() error {
 		return err
 	}
 	for _, m := range messages {
-		var u *user.User
-		if s.userManager != nil && m.User != "" {
-			u, err = s.userManager.UserByID(m.User)
-			if err != nil {
-				log.With(m).Err(err).Warn("Error sending delayed message")
-				continue
-			}
+		u, cancelReason, err := s.authorizeDelayedMessage(m)
+		if err != nil {
+			// The permission/account store could not be queried. This is not a denial: do not
+			// cancel the schedule and do not dispatch. The row stays unpublished (and on Postgres
+			// its claim expires), so a later run re-evaluates and either delivers or cancels.
+			log.With(m).Err(err).Warn("Error re-checking permissions for delayed message; skipping until the next run")
+			continue
+		}
+		if cancelReason != "" {
+			s.cancelDelayedMessage(m, cancelReason)
+			continue
 		}
 		v := s.visitor(m.Sender, u)
 		if err := s.sendDelayedMessage(v, m); err != nil {
@@ -2321,6 +2332,93 @@ func (s *Server) sendDelayedMessages() error {
 		}
 	}
 	return nil
+}
+
+// authorizeDelayedMessage re-validates the original publisher's right to publish to m.Topic
+// against the permission state in effect at delivery time. The write check ran when the message
+// was scheduled, but access may have changed during the delay: the topic may have been transferred
+// to another account, the publisher's write access revoked, or the publisher's account deleted.
+//
+// It returns the publisher user to build the delivery visitor with (nil for an anonymous publisher
+// or when no user manager is configured), a non-empty cancelReason when delivery must be stopped
+// permanently because authorization is definitively gone, and a non-nil error when the permission
+// store failed: callers must retry and must not deliver the message.
+func (s *Server) authorizeDelayedMessage(m *model.Message) (u *user.User, cancelReason string, err error) {
+	if s.userManager == nil {
+		// Authentication/access control is disabled: every topic is open, exactly as it was when
+		// the message was queued (the publish middleware short-circuits in the same case).
+		return nil, "", nil
+	}
+	if m.User == "" {
+		// Anonymous publisher. Re-check the Everyone/default access for the topic; this keeps
+		// anonymous public topics deliverable while catching a later lock-down of the topic.
+		if authErr := s.userManager.Authorize(nil, m.Topic, user.PermissionWrite); authErr != nil {
+			if errors.Is(authErr, user.ErrUnauthorized) {
+				return nil, delayedCancelReasonWriteDenied, nil
+			}
+			return nil, "", authErr
+		}
+		return nil, "", nil
+	}
+	u, err = s.userManager.UserByID(m.User)
+	if err != nil {
+		if errors.Is(err, user.ErrUserNotFound) {
+			// The account was hard-deleted (RemoveUser); its access rows went with it.
+			return nil, delayedCancelReasonUserDeleted, nil
+		}
+		return nil, "", err // Store failure while loading the publisher: retry, never infer denial
+	}
+	if u.Deleted {
+		// Soft-deleted account (MarkUserRemoved): the row lingers until the reaper removes it,
+		// but login is refused and all its access entries were deleted in the same transaction.
+		// Check the flag explicitly, because an open default-access policy would otherwise let
+		// the stale scheduled message through.
+		return u, delayedCancelReasonUserDeleted, nil
+	}
+	if authErr := s.userManager.Authorize(u, m.Topic, user.PermissionWrite); authErr != nil {
+		if errors.Is(authErr, user.ErrUnauthorized) {
+			// Current ACL/default access no longer grants this publisher write (revoked access,
+			// downgraded to read-only, or the topic transferred to another owner).
+			return u, delayedCancelReasonWriteDenied, nil
+		}
+		return u, "", authErr // Store failure while resolving ACLs: retry
+	}
+	return u, "", nil
+}
+
+// cancelDelayedMessage stops a due scheduled message that can no longer be delivered safely. It
+// removes the unpublished row so no current or future run can dispatch it (including after a
+// cluster takeover), removes any attachment files, and records an auditable WARN event plus a
+// metric increment. A failure to remove the row is logged and leaves the schedule in place for the
+// next run, which re-evaluates the denial and retries the removal; the message is never dispatched
+// on this path.
+func (s *Server) cancelDelayedMessage(m *model.Message, reason string) {
+	deletedID, err := s.messageCache.DeleteScheduledMessage(m.ID)
+	if err != nil {
+		log.Tag(tagPublish).With(m).
+			Field("delayed_cancel_reason", reason).
+			Err(err).
+			Warn("Failed to cancel delayed message whose publisher lost access; will retry")
+		return
+	}
+	if deletedID == "" {
+		// The row is already gone (concurrent cancellation, or it was published by another node).
+		// Nothing to audit as a new cancellation; the authorization decision still blocked delivery.
+		return
+	}
+	if s.attachment != nil {
+		if removeErr := s.attachment.Remove(deletedID); removeErr != nil {
+			log.Tag(tagPublish).With(m).
+				Field("delayed_cancel_reason", reason).
+				Err(removeErr).
+				Warn("Error removing attachments for cancelled delayed message")
+		}
+	}
+	metrics.DelayedMessagesCancelled.WithLabelValues(reason).Inc()
+	log.Tag(tagPublish).With(m).
+		Field("delayed_cancelled", true).
+		Field("delayed_cancel_reason", reason).
+		Warn("Cancelled delayed message: the original publisher no longer has write access to the topic or the account was deleted")
 }
 
 func (s *Server) sendDelayedMessage(v *visitor, m *model.Message) error {

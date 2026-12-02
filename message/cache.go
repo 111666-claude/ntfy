@@ -55,6 +55,8 @@ type queries struct {
 	insertMessages                   func(tx *sql.Tx, ms []*model.Message) error // Writes a batch of messages in as few statements as possible
 	selectScheduledMessageIDsBySeqID string
 	deleteScheduledBySequenceID      string
+	selectScheduledMessageIDByID     string // Selects the mid of one unpublished row by its message ID
+	deleteScheduledMessageByID       string // Deletes one unpublished row by its message ID
 	updateMessagesForTopicExpiry     string
 	selectMessagesByID               string
 	selectMessagesSinceTime          string
@@ -505,6 +507,29 @@ func (c *Cache) DeleteScheduledBySequenceID(topic, sequenceID string) ([]string,
 			return nil, err
 		}
 		return ids, nil
+	})
+}
+
+// DeleteScheduledMessage deletes a single unpublished (scheduled) message by its message ID.
+// It returns the deleted message ID (equal to id) when a scheduled row was removed, or an empty
+// string when no such scheduled row exists (already published, already cancelled, or never
+// stored). The returned ID lets callers remove any attachment files. The published = 0 guard
+// ensures a message that was delivered in the meantime is never deleted from history.
+func (c *Cache) DeleteScheduledMessage(id string) (string, error) {
+	c.maybeLock()
+	defer c.maybeUnlock()
+	return db.QueryTx(c.db, func(tx *sql.Tx) (string, error) {
+		var mid string
+		if err := tx.QueryRow(c.queries.selectScheduledMessageIDByID, id).Scan(&mid); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", nil
+			}
+			return "", err
+		}
+		if _, err := tx.Exec(c.queries.deleteScheduledMessageByID, id); err != nil {
+			return "", err
+		}
+		return mid, nil
 	})
 }
 

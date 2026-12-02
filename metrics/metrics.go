@@ -22,6 +22,12 @@ var (
 	MessagesPublishedFailure = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "ntfy_messages_published_failure",
 	})
+	// DelayedMessagesCancelled counts due scheduled messages that the delayed sender stopped
+	// instead of delivering, because the original publisher's write access was revoked or their
+	// account was deleted. The reason label is the stable audit reason (see server package).
+	DelayedMessagesCancelled = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "ntfy_delayed_messages_cancelled_total",
+	}, []string{"reason"})
 	MessagesCached = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "ntfy_messages_cached_total",
 	})
@@ -131,6 +137,7 @@ func init() {
 	prometheus.MustRegister(
 		MessagesPublishedSuccess,
 		MessagesPublishedFailure,
+		DelayedMessagesCancelled,
 		MessagesCached,
 		MessagePublishDurationMillis,
 		FirebasePublishedSuccess,
