@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/netip"
 	"slices"
 	"strings"
@@ -60,6 +61,15 @@ type Manager struct {
 	accessCache *accessCache            // In-memory snapshot of user_access; reloaded by accessWritten after every ACL mutation
 	quit        chan struct{}           // Closed by Close() to signal background goroutines to stop
 	mu          sync.Mutex
+
+	// prefsLocks serializes preferences read-modify-write chains per user (sharded by user ID),
+	// so concurrent account changes cannot overwrite each other's full prefs document.
+	prefsLocks prefsLockShards
+
+	// prefsHook, when set via SetPrefsUpdateHookForTest, is invoked at synchronization points
+	// inside UpdatePrefs to drive deterministic interleaving tests. Nil in production.
+	prefsHookMu sync.RWMutex
+	prefsHook   PrefsUpdateHook
 }
 
 var _ Auther = (*Manager)(nil)
@@ -365,6 +375,141 @@ func (a *Manager) ChangeSettings(userID string, prefs *Prefs) error {
 		return err
 	}
 	return nil
+}
+
+// PrefsUpdateFunc applies a change to a user's preferences inside UpdatePrefs.
+// The passed *Prefs is a fresh copy loaded from the database for this update;
+// mutate it in place. Returning an error aborts the update: the transaction is
+// rolled back and nothing is persisted. The returned preferences are the ones
+// that were persisted on success.
+type PrefsUpdateFunc func(prefs *Prefs) error
+
+// PrefsUpdatePhase names a synchronization point inside UpdatePrefs that test
+// hooks can use to force a deterministic interleaving.
+type PrefsUpdatePhase int
+
+const (
+	// PrefsUpdatePhaseBeforeLock is invoked before acquiring the per-user lock.
+	PrefsUpdatePhaseBeforeLock PrefsUpdatePhase = iota
+	// PrefsUpdatePhaseLoaded is invoked after the current preferences were loaded
+	// from the database (and the row lock held, on Postgres), before mutate runs.
+	PrefsUpdatePhaseLoaded
+	// PrefsUpdatePhaseBeforeWrite is invoked after mutate succeeded, just before
+	// the preferences are marshaled and written.
+	PrefsUpdatePhaseBeforeWrite
+)
+
+// PrefsUpdateHook is called at each PrefsUpdatePhase of every UpdatePrefs call.
+// A non-nil error aborts the update before it is persisted. Hooks may block to
+// arrange concurrent updates in a controlled order; they run while the per-user
+// lock (and, on Postgres, the row lock) is held, so they must always be released.
+type PrefsUpdateHook func(phase PrefsUpdatePhase, userID string) error
+
+// prefsLockShardCount is the number of locks in prefsLockShards. Different users
+// may share a shard, which only trades a little concurrency for a fixed-size,
+// leak-free lock set.
+const prefsLockShardCount = 16
+
+// prefsLockShards is a fixed set of mutexes used to serialize preferences
+// read-modify-write chains for the same user within this process.
+type prefsLockShards struct {
+	locks [prefsLockShardCount]sync.Mutex
+}
+
+// lock returns the mutex shard for the given user ID. The returned unlock func
+// must be called when the critical section is done.
+func (s *prefsLockShards) lock(userID string) func() {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(userID))
+	mu := &s.locks[h.Sum32()%prefsLockShardCount]
+	mu.Lock()
+	return mu.Unlock
+}
+
+// SetPrefsUpdateHookForTest installs a hook for deterministic concurrency tests.
+// The returned function restores the previous hook. This is test-only machinery
+// (cf. db.DB.MarkReplicasHealthyForTest); production code never sets a hook.
+func (a *Manager) SetPrefsUpdateHookForTest(hook PrefsUpdateHook) func() {
+	a.prefsHookMu.Lock()
+	previous := a.prefsHook
+	a.prefsHook = hook
+	a.prefsHookMu.Unlock()
+	return func() {
+		a.prefsHookMu.Lock()
+		a.prefsHook = previous
+		a.prefsHookMu.Unlock()
+	}
+}
+
+func (a *Manager) runPrefsUpdateHook(phase PrefsUpdatePhase, userID string) error {
+	a.prefsHookMu.RLock()
+	hook := a.prefsHook
+	a.prefsHookMu.RUnlock()
+	if hook == nil {
+		return nil
+	}
+	return hook(phase, userID)
+}
+
+// UpdatePrefs performs a serialized read-modify-write of the given user's
+// preferences document.
+//
+// Every call first acquires the per-user lock (so concurrent changes to the same
+// account are ordered in this process), then — inside a single transaction —
+// loads the most recently persisted preferences, applies mutate to that fresh
+// copy, and writes the result back. This is what makes concurrent changes to
+// different preference fields or different subscriptions accumulate instead of
+// overwriting each other: each mutation builds on the latest committed state
+// rather than on a snapshot the caller read earlier.
+//
+// On PostgreSQL the loading SELECT takes a row lock (SELECT ... FOR UPDATE), so
+// concurrent updates from different cluster nodes serialize on the user row as
+// well. On SQLite the per-process lock covers the supported single-node setup.
+//
+// If mutate (or a test hook) returns an error, the transaction is rolled back
+// and the error is returned unchanged; the database keeps its previous
+// preferences. On success the updated *Prefs is returned.
+func (a *Manager) UpdatePrefs(userID string, mutate PrefsUpdateFunc) (*Prefs, error) {
+	if err := a.runPrefsUpdateHook(PrefsUpdatePhaseBeforeLock, userID); err != nil {
+		return nil, err
+	}
+	unlock := a.prefsLocks.lock(userID)
+	defer unlock()
+
+	prefs, err := db.QueryTx(a.db, func(tx *sql.Tx) (*Prefs, error) {
+		var raw string
+		if err := tx.QueryRow(a.queries.selectUserPrefsByID, userID).Scan(&raw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrUserNotFound
+			}
+			return nil, err
+		}
+		current := &Prefs{}
+		if err := json.Unmarshal([]byte(raw), current); err != nil {
+			return nil, err
+		}
+		if err := a.runPrefsUpdateHook(PrefsUpdatePhaseLoaded, userID); err != nil {
+			return nil, err
+		}
+		if err := mutate(current); err != nil {
+			return nil, err
+		}
+		if err := a.runPrefsUpdateHook(PrefsUpdatePhaseBeforeWrite, userID); err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(current)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(a.queries.updateUserPrefs, string(b), userID); err != nil {
+			return nil, err
+		}
+		return current, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return prefs, nil
 }
 
 // ChangeTier changes a user's tier using the tier code. This function does not delete reservations, messages,

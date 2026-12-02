@@ -369,6 +369,7 @@ type queries struct {
 	updateUserRole                 string
 	updateUserProvisioned          string
 	updateUserPrefs                string
+	selectUserPrefsByID            string // Current prefs JSON for one user; row-locking on Postgres
 	updateUserTier                 string
 	updateUserDeleted              string
 	deleteUser                     string

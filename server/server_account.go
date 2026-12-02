@@ -398,38 +398,55 @@ func (s *Server) handleAccountSettingsChange(w http.ResponseWriter, r *http.Requ
 		return err
 	}
 	u := v.User()
-	if u.Prefs == nil {
-		u.Prefs = &user.Prefs{}
-	}
-	prefs := u.Prefs
-	if newPrefs.Language != nil {
-		prefs.Language = newPrefs.Language
-	}
-	if newPrefs.DateFormat != nil {
-		prefs.DateFormat = newPrefs.DateFormat
-	}
-	if newPrefs.TimeFormat != nil {
-		prefs.TimeFormat = newPrefs.TimeFormat
-	}
-	if newPrefs.Notification != nil {
-		if prefs.Notification == nil {
-			prefs.Notification = &user.NotificationPrefs{}
-		}
-		if newPrefs.Notification.DeleteAfter != nil {
-			prefs.Notification.DeleteAfter = newPrefs.Notification.DeleteAfter
-		}
-		if newPrefs.Notification.Sound != nil {
-			prefs.Notification.Sound = newPrefs.Notification.Sound
-		}
-		if newPrefs.Notification.MinPriority != nil {
-			prefs.Notification.MinPriority = newPrefs.Notification.MinPriority
-		}
-	}
 	logvr(v, r).Tag(tagAccount).Debug("Changing account settings for user %s", u.Name)
-	if err := s.userManager.ChangeSettings(u.ID, prefs); err != nil {
+	// Merge onto the latest persisted preferences inside the serialized
+	// read-modify-write chain, so a concurrent subscription or settings change
+	// cannot be overwritten by this request's stale snapshot.
+	_, err = s.userManager.UpdatePrefs(u.ID, func(prefs *user.Prefs) error {
+		mergeAccountSettings(prefs, newPrefs)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	return s.writeJSON(w, newSuccessResponse())
+}
+
+// mergeAccountSettings applies the non-nil fields of src onto dst using the same
+// field-level merge semantics as the account settings PATCH endpoint: omitted
+// fields and nil notification sub-fields are left untouched. Subscription data is
+// managed exclusively through the /v1/account/subscription endpoints.
+func mergeAccountSettings(dst, src *user.Prefs) {
+	if src.Language != nil {
+		dst.Language = src.Language
+	}
+	if src.DateFormat != nil {
+		dst.DateFormat = src.DateFormat
+	}
+	if src.TimeFormat != nil {
+		dst.TimeFormat = src.TimeFormat
+	}
+	if src.Notification != nil {
+		if dst.Notification == nil {
+			dst.Notification = &user.NotificationPrefs{}
+		}
+		if src.Notification.DeleteAfter != nil {
+			dst.Notification.DeleteAfter = src.Notification.DeleteAfter
+		}
+		if src.Notification.Sound != nil {
+			dst.Notification.Sound = src.Notification.Sound
+		}
+		if src.Notification.MinPriority != nil {
+			dst.Notification.MinPriority = src.Notification.MinPriority
+		}
+	}
+}
+
+// sameAccountSubscription reports whether two subscriptions identify the same
+// remote account topic. The (BaseURL, Topic) pair is the subscription identity
+// used by the add-conflict, change and delete endpoints.
+func sameAccountSubscription(a, b *user.Subscription) bool {
+	return a.BaseURL == b.BaseURL && a.Topic == b.Topic
 }
 
 func (s *Server) handleAccountSubscriptionAdd(w http.ResponseWriter, r *http.Request, v *visitor) error {
@@ -438,21 +455,26 @@ func (s *Server) handleAccountSubscriptionAdd(w http.ResponseWriter, r *http.Req
 		return err
 	}
 	u := v.User()
-	prefs := u.Prefs
-	if prefs == nil {
-		prefs = &user.Prefs{}
-	}
-	for _, subscription := range prefs.Subscriptions {
-		if newSubscription.BaseURL == subscription.BaseURL && newSubscription.Topic == subscription.Topic {
-			return errHTTPConflictSubscriptionExists
+	var added *user.Subscription
+	// The duplicate check runs against the freshly loaded preferences inside the
+	// serialized chain: two concurrent adds of the same (BaseURL, Topic) are
+	// ordered, and the second one observes the first and returns the existing
+	// conflict response instead of appending a duplicate.
+	_, err = s.userManager.UpdatePrefs(u.ID, func(prefs *user.Prefs) error {
+		for _, subscription := range prefs.Subscriptions {
+			if sameAccountSubscription(subscription, newSubscription) {
+				return errHTTPConflictSubscriptionExists
+			}
 		}
-	}
-	prefs.Subscriptions = append(prefs.Subscriptions, newSubscription)
-	logvr(v, r).Tag(tagAccount).With(newSubscription).Debug("Adding subscription for user %s", u.Name)
-	if err := s.userManager.ChangeSettings(u.ID, prefs); err != nil {
+		prefs.Subscriptions = append(prefs.Subscriptions, newSubscription)
+		added = newSubscription
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	return s.writeJSON(w, newSubscription)
+	logvr(v, r).Tag(tagAccount).With(added).Debug("Adding subscription for user %s", u.Name)
+	return s.writeJSON(w, added)
 }
 
 func (s *Server) handleAccountSubscriptionChange(w http.ResponseWriter, r *http.Request, v *visitor) error {
@@ -461,26 +483,25 @@ func (s *Server) handleAccountSubscriptionChange(w http.ResponseWriter, r *http.
 		return err
 	}
 	u := v.User()
-	prefs := u.Prefs
-	if prefs == nil || prefs.Subscriptions == nil {
-		return errHTTPNotFound
-	}
-	var subscription *user.Subscription
-	for _, sub := range prefs.Subscriptions {
-		if sub.BaseURL == updatedSubscription.BaseURL && sub.Topic == updatedSubscription.Topic {
-			sub.DisplayName = updatedSubscription.DisplayName
-			subscription = sub
-			break
+	var updated *user.Subscription
+	// Locate the subscription in the latest persisted state. If a concurrent
+	// delete removed it first, the lookup fails with 404 instead of resurrecting
+	// it from a stale snapshot when the full preferences document is written.
+	_, err = s.userManager.UpdatePrefs(u.ID, func(prefs *user.Prefs) error {
+		for _, sub := range prefs.Subscriptions {
+			if sameAccountSubscription(sub, updatedSubscription) {
+				sub.DisplayName = updatedSubscription.DisplayName
+				updated = sub
+				return nil
+			}
 		}
-	}
-	if subscription == nil {
 		return errHTTPNotFound
-	}
-	logvr(v, r).Tag(tagAccount).With(subscription).Debug("Changing subscription for user %s", u.Name)
-	if err := s.userManager.ChangeSettings(u.ID, prefs); err != nil {
+	})
+	if err != nil {
 		return err
 	}
-	return s.writeJSON(w, subscription)
+	logvr(v, r).Tag(tagAccount).With(updated).Debug("Changing subscription for user %s", u.Name)
+	return s.writeJSON(w, updated)
 }
 
 func (s *Server) handleAccountSubscriptionDelete(w http.ResponseWriter, r *http.Request, v *visitor) error {
@@ -488,23 +509,37 @@ func (s *Server) handleAccountSubscriptionDelete(w http.ResponseWriter, r *http.
 	deleteBaseURL := readParam(r, "X-BaseURL", "BaseURL")
 	deleteTopic := readParam(r, "X-Topic", "Topic")
 	u := v.User()
-	prefs := u.Prefs
-	if prefs == nil || prefs.Subscriptions == nil {
-		return nil
-	}
-	newSubscriptions := make([]*user.Subscription, 0)
-	for _, sub := range u.Prefs.Subscriptions {
-		if sub.BaseURL == deleteBaseURL && sub.Topic == deleteTopic {
-			logvr(v, r).Tag(tagAccount).With(sub).Debug("Removing subscription for user %s", u.Name)
-		} else {
-			newSubscriptions = append(newSubscriptions, sub)
+	hadSubscriptions := false
+	// Filter the freshly loaded subscription list inside the serialized chain.
+	// A concurrent add/change is either already visible here (and preserved or
+	// filtered accordingly) or runs after this delete and builds on the state
+	// without the removed subscription; a stale full-document write can never
+	// resurrect the deleted subscription.
+	_, err := s.userManager.UpdatePrefs(u.ID, func(prefs *user.Prefs) error {
+		if len(prefs.Subscriptions) == 0 {
+			return nil
 		}
-	}
-	if len(newSubscriptions) < len(prefs.Subscriptions) {
+		hadSubscriptions = true
+		deleted := &user.Subscription{BaseURL: deleteBaseURL, Topic: deleteTopic}
+		newSubscriptions := make([]*user.Subscription, 0, len(prefs.Subscriptions))
+		for _, sub := range prefs.Subscriptions {
+			if sameAccountSubscription(sub, deleted) {
+				logvr(v, r).Tag(tagAccount).With(sub).Debug("Removing subscription for user %s", u.Name)
+			} else {
+				newSubscriptions = append(newSubscriptions, sub)
+			}
+		}
 		prefs.Subscriptions = newSubscriptions
-		if err := s.userManager.ChangeSettings(u.ID, prefs); err != nil {
-			return err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// Preserve the historical response for accounts that never had any
+	// subscriptions: the handler previously returned without writing a body,
+	// yielding an empty 200.
+	if !hadSubscriptions {
+		return nil
 	}
 	return s.writeJSON(w, newSuccessResponse())
 }
